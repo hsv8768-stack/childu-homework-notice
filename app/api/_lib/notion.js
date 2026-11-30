@@ -443,6 +443,15 @@ export function getAlertFromPage(page) {
       ])
     ),
 
+    // 학생 개인 안내 DB에 새로 추가하는 선택(Select) 항목입니다.
+    homeworkCompletion: propText(
+      getProp(page, ["숙제 이행", "숙제이행", "숙제 완료 여부"])
+    ).trim(),
+
+    attendance: propText(
+      getProp(page, ["출결", "출결 상태", "출석 상태"])
+    ).trim(),
+
     public: propCheckbox(getProp(page, ["공개", "public", "Public"]), true)
   };
 }
