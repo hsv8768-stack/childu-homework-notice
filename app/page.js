@@ -76,6 +76,7 @@ export default function Page() {
   const [notice, setNotice] = useState(null);
   const [individualHistory, setIndividualHistory] = useState([]);
   const [individualHistoryLoading, setIndividualHistoryLoading] = useState(false);
+  const [individualHistoryError, setIndividualHistoryError] = useState("");
   const [selectedDate, setSelectedDate] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -130,17 +131,21 @@ export default function Page() {
   async function loadIndividualHistory(studentName, pin) {
     try {
       setIndividualHistoryLoading(true);
+      setIndividualHistoryError("");
       const response = await fetch("/api/individual-history", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ studentName, pin })
       });
-      if (response.ok) {
-        const result = await response.json();
-        setIndividualHistory(result.history || []);
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        setIndividualHistoryError(result?.error || "개인 기록을 불러오지 못했습니다.");
+        return;
       }
+      setIndividualHistory(Array.isArray(result.history) ? result.history : []);
+      if (result.warning) setIndividualHistoryError(result.warning);
     } catch (_) {
-      // 이전 기록 조회가 실패해도 현재 숙제 안내장 열람은 유지합니다.
+      setIndividualHistoryError("개인 기록 조회 중 연결 문제가 발생했습니다.");
     } finally {
       setIndividualHistoryLoading(false);
     }
@@ -186,6 +191,7 @@ export default function Page() {
 
       setNotice(data);
       setIndividualHistory([]);
+      setIndividualHistoryError("");
       void loadIndividualHistory(cleanName, cleanPin);
 
       if (data.homeworkHistory?.length) {
@@ -206,6 +212,7 @@ export default function Page() {
     setNotice(null);
     setIndividualHistory([]);
     setIndividualHistoryLoading(false);
+    setIndividualHistoryError("");
     setStudentName("");
     setPin("");
     setSelectedDate("");
@@ -358,50 +365,11 @@ export default function Page() {
                     </div>
                   </div>
 
-                  {(selectedIndividual.homeworkCompletion || selectedIndividual.attendance) && (
-                    <div className="personal-status-grid">
-                      {selectedIndividual.homeworkCompletion && (
-                        <div className="personal-status-item">
-                          <div className="personal-status-label">
-                            <CuteIcon name="clipboard" small />
-                            <span>숙제 이행</span>
-                          </div>
-                          <strong>{selectedIndividual.homeworkCompletion}</strong>
-                        </div>
-                      )}
-                      {selectedIndividual.attendance && (
-                        <div className="personal-status-item">
-                          <div className="personal-status-label">
-                            <CuteIcon name="calendar" small />
-                            <span>출결</span>
-                          </div>
-                          <strong>{selectedIndividual.attendance}</strong>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {selectedIndividual.homeworkStatus && (
-                    <div className="memo">
-                      <strong>숙제 확인</strong>
-                      <br />
-                      {selectedIndividual.homeworkStatus}
-                    </div>
-                  )}
-
                   {selectedIndividual.individualNotice && (
                     <div className="memo">
                       <strong>개별 전달사항</strong>
                       <br />
                       {selectedIndividual.individualNotice}
-                    </div>
-                  )}
-
-                  {selectedIndividual.individualHomework && (
-                    <div className="memo">
-                      <strong>개별 숙제</strong>
-                      <br />
-                      {selectedIndividual.individualHomework}
                     </div>
                   )}
 
@@ -413,16 +381,18 @@ export default function Page() {
                     </div>
                   )}
 
-                  {!selectedIndividual.homeworkStatus &&
-                    !selectedIndividual.individualNotice &&
-                    !selectedIndividual.individualHomework &&
+                  {!selectedIndividual.individualNotice &&
                     !selectedIndividual.memo && (
                       <div className="memo">개별 안내는 없습니다.</div>
                     )}
                 </div>
               ) : (
                 <div className="memo">
-                  이 날짜에 저장된 개인 기록이 없습니다. 반 공통 숙제도 확인해 주세요.
+                  {individualHistoryLoading
+                    ? "날짜별 개인 기록을 불러오는 중입니다..."
+                    : individualHistoryError
+                      ? "날짜별 개인 안내를 확인하지 못했습니다. 다시 로그인해 주세요."
+                      : "선택한 날짜의 개별 시험·메시지 기록이 없습니다."}
                 </div>
               )}
             </div>
@@ -452,6 +422,11 @@ export default function Page() {
 <div className="history-help">
                   최근 7일 동안 저장된 반별 숙제와 개인 안내를 날짜별로 확인할 수 있습니다.
                   {individualHistoryLoading && " 개인 기록을 불러오는 중입니다..."}
+                  {individualHistoryError && (
+                    <span style={{ display: "block", color: "#af5872", marginTop: 5 }}>
+                      {individualHistoryError}
+                    </span>
+                  )}
                 </div>
               </div>
             )}
@@ -467,8 +442,50 @@ export default function Page() {
                   <span>{formatDateLabel(selectedHomework.date)} 숙제 안내</span>
                 </div>
 
-                <SectionCard icon="clipboard" tone="blue" title="지난 숙제">
-                  {selectedHomework.homework.previous || "-"}
+                {/* 기존 반 공통 '지난 숙제' 대신 날짜별 개인 숙제와 출결을 표시합니다. */}
+                <SectionCard icon="clipboard" tone="blue" title="개별 숙제 · 출결">
+                  <div className="personal-progress-grid">
+                    <div className="personal-progress-tile">
+                      <span className="personal-progress-caption">숙제 이행</span>
+                      <strong className={selectedIndividual?.homeworkCompletion === "미완료" ? "personal-progress-negative" : ""}>
+                        {selectedIndividual?.homeworkCompletion || "미입력"}
+                      </strong>
+                    </div>
+                    <div className="personal-progress-tile">
+                      <span className="personal-progress-caption">출결</span>
+                      <strong className={selectedIndividual?.attendance === "결석" ? "personal-progress-negative" : ""}>
+                        {selectedIndividual?.attendance || "미입력"}
+                      </strong>
+                    </div>
+                  </div>
+                  {selectedIndividual?.individualHomework && (
+                    <div className="personal-progress-note">
+                      <span>개별 숙제</span>
+                      <p>{selectedIndividual.individualHomework}</p>
+                    </div>
+                  )}
+                  {selectedIndividual?.homeworkStatus && (
+                    <div className="personal-progress-note">
+                      <span>숙제 확인 메모</span>
+                      <p>{selectedIndividual.homeworkStatus}</p>
+                    </div>
+                  )}
+                  {!selectedIndividual && (
+                    <div className="personal-progress-help">
+                      {individualHistoryLoading
+                        ? "학생별 숙제와 출결 정보를 확인하고 있습니다..."
+                        : "선택한 날짜의 개인 숙제·출결이 입력되지 않았습니다. 노션의 날짜와 학생명을 확인해 주세요."}
+                    </div>
+                  )}
+                  {selectedIndividual &&
+                    !selectedIndividual.homeworkCompletion &&
+                    !selectedIndividual.attendance &&
+                    !selectedIndividual.individualHomework &&
+                    !selectedIndividual.homeworkStatus && (
+                      <div className="personal-progress-help">
+                        이 날짜에는 개별 숙제·출결이 입력되지 않았습니다.
+                      </div>
+                  )}
                 </SectionCard>
 
                 <SectionCard icon="megaphone" tone="rose" title="전달사항">
@@ -492,43 +509,69 @@ export default function Page() {
         )}
       </main>
       <style jsx>{`
-        .personal-status-grid {
+        .personal-progress-grid {
           display: grid;
           grid-template-columns: repeat(2, minmax(0, 1fr));
-          gap: 8px;
-          margin-top: 10px;
+          gap: 9px;
+          margin: 0 0 10px;
         }
-        .personal-status-item {
+        .personal-progress-tile {
           min-width: 0;
+          border: 1px solid #eee9f1;
+          border-radius: 15px;
+          background: #fffafc;
+          padding: 14px 13px;
           display: flex;
           flex-direction: column;
-          gap: 6px;
-          padding: 11px 12px;
-          border: 1px solid #eee8ee;
-          border-radius: 13px;
-          background: #fff;
+          gap: 7px;
         }
-        .personal-status-label {
-          display: flex;
-          align-items: center;
-          gap: 6px;
-          color: #747b8b;
+        .personal-progress-caption {
           font-size: 12px;
           font-weight: 750;
+          color: #7e8290;
         }
-        .personal-status-label :global(.cute-icon) {
-          width: 23px;
-          height: 23px;
-          flex-shrink: 0;
-        }
-        .personal-status-item strong {
+        .personal-progress-tile strong {
+          font-size: 16px;
+          font-weight: 850;
           color: #25385f;
-          font-size: 15px;
+        }
+        .personal-progress-tile .personal-progress-negative {
+          color: #ad5977;
+        }
+        .personal-progress-note {
+          padding: 13px 14px;
+          margin-top: 9px;
+          border-radius: 14px;
+          border: 1px solid #ebeef4;
+          background: #fff;
+          white-space: pre-wrap;
+        }
+        .personal-progress-note span {
+          display: block;
+          margin-bottom: 6px;
+          color: #69758b;
+          font-size: 12px;
           font-weight: 800;
-          overflow-wrap: anywhere;
+        }
+        .personal-progress-note p {
+          margin: 0;
+          font-size: 14px;
+          color: #283549;
+          line-height: 1.75;
+          word-break: keep-all;
+        }
+        .personal-progress-help {
+          margin-top: 8px;
+          padding: 11px 12px;
+          border-radius: 12px;
+          background: #f7f8fb;
+          color: #788193;
+          font-size: 12px;
+          line-height: 1.7;
+          word-break: keep-all;
         }
         @media (max-width: 350px) {
-          .personal-status-grid { grid-template-columns: 1fr; }
+          .personal-progress-grid { grid-template-columns: 1fr; }
         }
       `}</style>
     </div>
