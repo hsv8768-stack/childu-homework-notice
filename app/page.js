@@ -330,6 +330,35 @@ export default function Page() {
               <p>{notice.date || todayText()}</p>
             </div>
 
+            {sortedHistory.length > 0 && (
+              <div className="panel" style={{ marginTop: "16px" }}>
+                <div className="panel-head"><CuteIcon name="calendar" small /> 학습 안내 날짜 선택</div>
+
+<div className="history-dates">
+                  {sortedHistory.map((item) => {
+                    const isToday = item.date === todayIsoKst(0);
+                    const isSelected = selectedDate === item.date;
+
+                    return (
+                      <button
+                        key={item.date}
+                        type="button"
+                        onClick={() => setSelectedDate(item.date)}
+                        className={`history-day${isSelected ? " is-selected" : ""}${isToday ? " is-today" : ""}`}
+                      >
+                        {dateButtonLabel(item.date)}
+                      </button>
+                    );
+                  })}
+                </div>
+
+<div className="history-help">
+                  최근 7일 동안 저장된 반별 숙제와 개인 안내를 날짜별로 확인할 수 있습니다.
+                  {individualHistoryLoading && " 개인 기록을 불러오는 중입니다..."}
+                </div>
+              </div>
+            )}
+
             <div className="personal">
               <div className="personal-title">
                 <div className="round-icon"><CuteIcon name="chat" /></div>
@@ -426,35 +455,6 @@ export default function Page() {
                 </div>
               )}
             </div>
-
-            {sortedHistory.length > 0 && (
-              <div className="panel" style={{ marginTop: "16px" }}>
-                <div className="panel-head"><CuteIcon name="calendar" small /> 학습 안내 날짜 선택</div>
-
-<div className="history-dates">
-                  {sortedHistory.map((item) => {
-                    const isToday = item.date === todayIsoKst(0);
-                    const isSelected = selectedDate === item.date;
-
-                    return (
-                      <button
-                        key={item.date}
-                        type="button"
-                        onClick={() => setSelectedDate(item.date)}
-                        className={`history-day${isSelected ? " is-selected" : ""}${isToday ? " is-today" : ""}`}
-                      >
-                        {dateButtonLabel(item.date)}
-                      </button>
-                    );
-                  })}
-                </div>
-
-<div className="history-help">
-                  최근 7일 동안 저장된 반별 숙제와 개인 안내를 날짜별로 확인할 수 있습니다.
-                  {individualHistoryLoading && " 개인 기록을 불러오는 중입니다..."}
-                </div>
-              </div>
-            )}
 
             {!selectedHomework?.homework ? (
               <div className="error-box">
