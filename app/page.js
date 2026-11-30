@@ -108,7 +108,19 @@ export default function Page() {
 
   const selectedIndividual = useMemo(() => {
     const saved = individualHistory.find((item) => item.date === selectedDate);
-    if (saved) return saved.alert;
+    if (saved) {
+      // 날짜별 저장 기록 우선. 다만 당일 새 노션 항목은 최신 값이 있으면 보완합니다.
+      if (notice?.alert && selectedDate === notice.date) {
+        const updated = { ...saved.alert };
+        for (const key of ["homeworkCompletion", "attendance"]) {
+          if (String(notice.alert[key] ?? "").trim()) {
+            updated[key] = notice.alert[key];
+          }
+        }
+        return updated;
+      }
+      return saved.alert;
+    }
     // 아직 저장하지 않은 최신 안내는 기존 화면을 유지하되,
     // 과거 날짜에 현재 안내를 잘못 붙여 표시하지는 않습니다.
     if (notice?.alert && selectedDate === notice.date) return notice.alert;
@@ -346,6 +358,29 @@ export default function Page() {
                     </div>
                   </div>
 
+                  {(selectedIndividual.homeworkCompletion || selectedIndividual.attendance) && (
+                    <div className="personal-status-grid">
+                      {selectedIndividual.homeworkCompletion && (
+                        <div className="personal-status-item">
+                          <div className="personal-status-label">
+                            <CuteIcon name="clipboard" small />
+                            <span>숙제 이행</span>
+                          </div>
+                          <strong>{selectedIndividual.homeworkCompletion}</strong>
+                        </div>
+                      )}
+                      {selectedIndividual.attendance && (
+                        <div className="personal-status-item">
+                          <div className="personal-status-label">
+                            <CuteIcon name="calendar" small />
+                            <span>출결</span>
+                          </div>
+                          <strong>{selectedIndividual.attendance}</strong>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {selectedIndividual.homeworkStatus && (
                     <div className="memo">
                       <strong>숙제 확인</strong>
@@ -456,6 +491,46 @@ export default function Page() {
           </section>
         )}
       </main>
+      <style jsx>{`
+        .personal-status-grid {
+          display: grid;
+          grid-template-columns: repeat(2, minmax(0, 1fr));
+          gap: 8px;
+          margin-top: 10px;
+        }
+        .personal-status-item {
+          min-width: 0;
+          display: flex;
+          flex-direction: column;
+          gap: 6px;
+          padding: 11px 12px;
+          border: 1px solid #eee8ee;
+          border-radius: 13px;
+          background: #fff;
+        }
+        .personal-status-label {
+          display: flex;
+          align-items: center;
+          gap: 6px;
+          color: #747b8b;
+          font-size: 12px;
+          font-weight: 750;
+        }
+        .personal-status-label :global(.cute-icon) {
+          width: 23px;
+          height: 23px;
+          flex-shrink: 0;
+        }
+        .personal-status-item strong {
+          color: #25385f;
+          font-size: 15px;
+          font-weight: 800;
+          overflow-wrap: anywhere;
+        }
+        @media (max-width: 350px) {
+          .personal-status-grid { grid-template-columns: 1fr; }
+        }
+      `}</style>
     </div>
   );
 }
