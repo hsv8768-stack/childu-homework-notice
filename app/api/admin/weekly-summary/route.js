@@ -1,4 +1,135 @@
-   const text = source.slice(start, end)
+import { timingSafeEqual } from "node:crypto";
+import { kv } from "@vercel/kv";
+
+import {
+  getAlertFromPage,
+  getHomeworkFromPage,
+  getProp,
+  getStudentFromPage,
+  isActiveStudent,
+  normalizeLevel,
+  notionQuery,
+  propText,
+  todayKst
+} from "../../_lib/notion";
+import { getIndividualHistory } from "../../_lib/individualHistory";
+import { getHomeworkHistory } from "../../_lib/homeworkHistory";
+
+export const runtime = "nodejs";
+export const dynamic = "force-dynamic";
+
+const DAYS = 7;
+const MAX_CALLS_PER_DAY = 150;
+const HEADING = "[ChiidU 모스트영어학원 주간 학습 안내]";
+const CLOSING = "가정에서는 매일 숙제사이트에서 숙제와 수업현황을 확인해주시길 바랍니다💗";
+
+function safeEqual(a, b) {
+  const left = Buffer.from(String(a ?? ""));
+  const right = Buffer.from(String(b ?? ""));
+  return left.length === right.length && timingSafeEqual(left, right);
+}
+
+function isAdmin(body) {
+  return Boolean(
+    process.env.ADMIN_NAME &&
+    process.env.ADMIN_PIN &&
+    safeEqual(String(body?.adminName ?? "").trim(), process.env.ADMIN_NAME) &&
+    safeEqual(String(body?.adminPin ?? "").trim(), process.env.ADMIN_PIN)
+  );
+}
+
+function compact(value) {
+  return String(value ?? "").replace(/\s/g, "").trim();
+}
+
+function validDate(value) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const parsed = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+}
+
+// 반드시 달이 바뀌어도 끊어지지 않는 7일을 생성합니다.
+// 예: 2026-12-04 → 11/28, 11/29, 11/30, 12/01, 12/02, 12/03, 12/04
+function lastSevenDates(targetDate) {
+  const anchor = new Date(`${targetDate}T12:00:00Z`);
+  return Array.from({ length: DAYS }, (_, i) => {
+    const date = new Date(anchor);
+    date.setUTCDate(anchor.getUTCDate() - (DAYS - 1 - i));
+    return date.toISOString().slice(0, 10);
+  });
+}
+
+function dayOfWeek(iso) {
+  return new Date(`${iso}T12:00:00Z`).getUTCDay();
+}
+
+function dateLabel(iso) {
+  const d = new Date(`${iso}T12:00:00Z`);
+  const weekday = ["일", "월", "화", "수", "목", "금", "토"][d.getUTCDay()];
+  return `${d.getUTCMonth() + 1}/${d.getUTCDate()}(${weekday})`;
+}
+
+function weekLabel(iso) {
+  const [year, month, day] = iso.split("-").map(Number);
+  return `${year}년 ${month}월 ${Math.ceil(day / 7)}주차`;
+}
+
+function safeText(value, studentName = "", max = 1400) {
+  let result = String(value ?? "").trim().slice(0, max);
+  if (!result || ["-", "없음", "미입력", "미기록", "해당없음"].includes(result)) return "";
+  if (studentName) result = result.split(studentName).join("[학생]");
+  return result
+    .replace(/01[016789][-\s]?\d{3,4}[-\s]?\d{4}/g, "[전화번호]")
+    .replace(/[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}/g, "[이메일]")
+    .replace(/\b\d{6}[-\s]?[1-4]\d{6}\b/g, "[개인정보]")
+    .replace(/https?:\/\/\S+/gi, "[링크]");
+}
+
+function readProp(page, names) {
+  return propText(getProp(page, names)).trim();
+}
+
+// 기존에 저장된 값 + 노션에 추가된 세부 시험/출결/숙제 칸 읽기
+function fromNotionAlert(page) {
+  return {
+    ...getAlertFromPage(page),
+    listening: readProp(page, ["듣기시험", "듣기 시험", "듣기 점수", "듣기"]),
+    reading: readProp(page, ["독해시험", "독해 시험", "독해 점수"]),
+    grammarSpecific: readProp(page, ["문법시험", "문법 시험", "문법 점수"]),
+    // 노션에서 재시험 속성을 '단어재시험여부'로 명명한 경우도 지원
+    retest: readProp(page, ["단어재시험여부", "단어 재시험 여부", "단어재시험", "재시험", "재시험 여부", "리테스트"]) || getAlertFromPage(page).retest,
+    homeworkCompletion: readProp(page, ["숙제 이행", "숙제이행", "숙제 완료 여부"]),
+    attendance: readProp(page, ["출결", "출결 상태", "출석 상태"])
+  };
+}
+
+function normalValue(value) {
+  return String(value ?? "").replace(/\s+/g, "").toLowerCase();
+}
+
+function isScore(value) {
+  const valueText = String(value ?? "").trim();
+  return Boolean(valueText && !["-", "없음", "미응시", "미실시", "x", "X", "미입력"].includes(valueText));
+}
+
+// 노션의 통합 칸 예시:
+// 💚문법시험:<접속사/전치사>80점 💙독해시험: 85점
+// 두 시험을 분리하되, 한 주에 각각 한 번씩만 표시합니다.
+function splitCombinedExam(value) {
+  const source = String(value ?? "").trim();
+  const result = { grammar: "", reading: "", combined: "" };
+  if (!isScore(source)) return result;
+  const pattern = /(문법|독해)\s*시험\s*[:：]?/g;
+  const found = [...source.matchAll(pattern)];
+  if (!found.length) {
+    result.combined = source;
+    return result;
+  }
+  for (let i = 0; i < found.length; i++) {
+    const item = found[i];
+    const start = item.index + item[0].length;
+    const end = i + 1 < found.length ? found[i + 1].index : source.length;
+    const text = source.slice(start, end)
       .replace(/^[\s💚💙🟣\-•]+/u, "")
       .replace(/[\s💚💙🟣\-•]+$/u, "")
       .trim();
@@ -39,19 +170,26 @@ function examLines(records) {
   return lines;
 }
 
-function isRetest(value) {
+// 재시험 O/통과/미통과처럼 실제로 있었던 경우만 기록합니다.
+// X, 없음, 미실시는 '재시험을 보지 않았다'는 뜻이므로 발송하지 않습니다.
+function retestResult(value) {
   const v = normalValue(value);
-  if (!v || ["x", "×", "-", "해당없음", "없음", "미실시", "미응시", "no", "n"].includes(v)) return false;
-  if (/재시험(없음|안함|미실시|불필요)|재시험대상아님/.test(v)) return false;
-  return ["o", "○", "◯", "예", "yes", "y"].includes(v) ||
-    /재시험|재응시|리테스트|실시|통과|불합격/.test(v);
+  if (!v || ["x", "×", "-", "해당없음", "없음", "미실시", "미응시", "no", "n", "미입력"].includes(v)) return "";
+  if (/재시험(없음|안함|미실시|불필요)|재시험대상아님/.test(v)) return "";
+  if (/예정|예고|다음주|내일/.test(v) && !/실시했|진행했|응시했|봤음|보았음/.test(v)) return "";
+  if (/미통과|불합격|재시험불합격/.test(v)) return "단어 재시험 미통과";
+  if (/통과|합격/.test(v)) return "단어 재시험 통과";
+  if (["o", "○", "◯", "예", "yes", "y", "실시", "응시"].includes(v) ||
+      /재시험|재응시|리테스트|재평가/.test(v)) return "단어 재시험 O";
+  return "";
 }
 
 function homeworkException(value) {
   const v = normalValue(value);
-  if (!v) return "";
-  if (/미완료|미제출|미이행|안해|안함|하지않|누락|미지참|못해|못함|미수행/.test(v) || ["x", "×", "❌"].includes(v)) return "X";
-  if (/부분|일부|미흡|덜함/.test(v) || ["△", "▲"].includes(v)) return "△";
+  if (!v || ["-", "미입력", "해당없음", "없음"].includes(v)) return "";
+  if (/부분|일부|미흡|덜함/.test(v) || ["△", "▲", "세모"].includes(v)) return "숙제 부분완료(△)";
+  if (/미완료|미제출|미이행|안해|안함|하지않|누락|미지참|못해|못함|미수행/.test(v) || ["x", "×", "❌"].includes(v)) return "숙제 미완료(X)";
+  // 완료, 제출, O 등 정상 이행은 안내문에서 생략
   return "";
 }
 
@@ -60,26 +198,63 @@ function attendanceException(value) {
   if (!v || /지각없음|결석없음|정상출석|모두출석|개근/.test(v)) return "";
   if (/결석/.test(v) || ["x", "×"].includes(v)) return "결석(X)";
   if (/지각/.test(v) || ["△", "▲"].includes(v)) return "지각(△)";
+  if (/조퇴/.test(v)) return "조퇴";
   return "";
 }
 
+// 일어난 날짜별 사실은 AI에 맡기지 않습니다.
+// 각 날짜의 재시험·숙제 미이행·지각·결석을 하나도 빠뜨리지 않고 출력합니다.
 function exceptionLines(records) {
-  const retest = [];
-  const homework = [];
-  const attendance = [];
-  for (const record of records) {
-    const label = dateLabel(record.date);
-    if (isRetest(record.retest)) retest.push(`${label} O`);
-    const h = homeworkException(record.homeworkCompletion || record.homeworkStatus);
-    if (h) homework.push(`${label} ${h}`);
-    const a = attendanceException(record.attendance);
-    if (a) attendance.push(`${label} ${a}`);
-  }
   const lines = [];
-  if (retest.length) lines.push(`- 재시험: ${retest.join(" · ")}`);
-  if (homework.length) lines.push(`- 숙제 미이행: ${homework.join(" · ")}`);
-  if (attendance.length) lines.push(`- 출결: ${attendance.join(" · ")}`);
+  for (const record of records) {
+    const parts = [];
+    const retest = retestResult(record.retest);
+    const homework = homeworkException(record.homeworkCompletion || record.homeworkStatus);
+    const attendance = attendanceException(record.attendance);
+    if (retest) parts.push(retest);
+    if (homework) parts.push(homework);
+    if (attendance) parts.push(attendance);
+    if (parts.length) lines.push(`- ${dateLabel(record.date)}: ${parts.join(" · ")}`);
+  }
   return lines;
+}
+
+// 반별·개별 기록과 다른, 다가오는 일정만 알려주는 문장은 '지난주 있었던 일'로 쓰지 않습니다.
+// 실제 진행을 확인할 수 없는 시험 예정 공지를 완료한 사실로 바꾸지 않는 안전장치입니다.
+function splitSentences(text) {
+  return String(text || "")
+    .split(/(?<=[.!?。])\s+|\n+/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function prospectiveOnly(sentence) {
+  const s = String(sentence || "").replace(/\s+/g, "");
+  const completed = /진행했|실시했|응시했|봤습니다|보았습니다|받았습니다|마쳤|완료했|전달했|배부했|연습했|풀었|학습했|주의를받|지도를받|이어갔/.test(s);
+  if (completed) return false;
+  if (/예정|계획입니다|다음주|차주|내일|모레|추후|예고|있음을안내|시험이있습니다/.test(s)) return true;
+  if (/시험|평가/.test(s) && /안내드립니다|실시합니다|진행합니다|준비해주세요|준비바랍니다/.test(s)) return true;
+  return false;
+}
+
+function historicalNote(raw, studentName) {
+  const filtered = splitSentences(safeText(raw, studentName, 1400))
+    .filter((part) => !prospectiveOnly(part));
+  return filtered.join(" ").trim();
+}
+
+// AI가 간혹 섞어 쓰는 미래형 공지·안내 화법을 결과에서 제거하고 과거형으로 정리합니다.
+function pastTenseOnly(text) {
+  const sentences = splitSentences(String(text || ""))
+    .filter((sentence) => !prospectiveOnly(sentence));
+  return sentences.join(" ")
+    .replace(/연습하고 있습니다/g, "연습했습니다")
+    .replace(/진행하고 있습니다/g, "진행했습니다")
+    .replace(/학습하고 있습니다/g, "학습했습니다")
+    .replace(/이어가고 있습니다/g, "이어갔습니다")
+    .replace(/확인하고 있습니다/g, "확인했습니다")
+    .replace(/안내드립니다[.!]?/g, "")
+    .trim();
 }
 
 // 긴 공지의 단순 복붙·공백·기호 변경을 일차적으로 걸러냅니다.
@@ -94,9 +269,8 @@ function fingerprint(text) {
 function getGroupedNotes(records, studentName) {
   const groups = [];
   for (const record of records) {
-    const candidates = [record.individualNotice, record.memo];
-    for (const raw of candidates) {
-      const text = safeText(raw, studentName, 1300);
+    for (const raw of [record.individualNotice, record.memo]) {
+      const text = historicalNote(raw, studentName);
       const key = fingerprint(text);
       if (!key) continue;
       let group = groups.find((item) => item.key === key);
@@ -108,6 +282,18 @@ function getGroupedNotes(records, studentName) {
     }
   }
   return groups.map(({ text, dates }) => ({ text, dates: dates.sort() }));
+}
+
+function isSpecificIncident(text) {
+  return /주의를?\s*받|주의\s*받|지적을?\s*받|수업\s*방해|떠들|소란|다툼|싸움|분쟁|상담을?\s*진행|강하게\s*지도|생활지도/.test(String(text || ""));
+}
+
+// AI가 특이사항을 놓쳐도 원문에 있는 단발 사건은 날짜와 함께 보존합니다.
+function guaranteedIncidents(groups) {
+  return groups
+    .filter((g) => g.dates.length === 1 && isSpecificIncident(g.text))
+    .map((g) => ({date:g.dates[0], text:pastTenseOnly(g.text).slice(0,260)}))
+    .filter((g) => g.text);
 }
 
 // 기간 내 반별 '오늘의 수업' 진도를 저장 기록 + 노션 원본으로 병합합니다.
@@ -170,7 +356,7 @@ function mergePersonalRecords(savedHistory, notionPages, name, level, allowedDat
 function fallbackNarrative(progress, groups) {
   const learning = [...new Set(progress.map((item) => item.todayClass))].slice(0, 5);
   const generalNotice = groups.map((group) => group.text).slice(0, 3).join(" / ");
-  return { learning, generalNotice, incidents: [] };
+  return { learning, generalNotice: pastTenseOnly(generalNotice), incidents: guaranteedIncidents(groups) };
 }
 
 // AI는 수업 진도와 개인 메시지만 정리합니다. 시험 점수와 상태 판정은 서버가 확정합니다.
@@ -191,13 +377,18 @@ async function summarizeNarrative(progress, groupedNotes) {
     "교재명, 단원명, Time 번호, 시험 범위는 입력에서 확인한 그대로 유지하세요.",
     "단어·문법·독해의 시험 점수나 출결·숙제 이행은 다른 코드가 정리하므로 언급하지 마세요.",
     "재시험 사실도 확인 사항에서 따로 표시하므로 개별 전달사항에서 같은 내용을 반복하지 마세요.",
-    "generalNotice: 일주일간 반복된 개인 안내는 하나로 묶어 1~2문장으로 정리하세요.",
-    "예: 듣기평가 오답의 딕테이션 연습과 교재 전달 예정을 중복 없이 1회 안내.",
+    "generalNotice: 이번 주에 실제로 있었던 활동·지도·반응을 과거형으로 1~3문장만 정리하세요.",
+    "개별 전달사항은 학부모님이 지난 일주일을 돌아보는 글입니다. '진행했습니다', '연습했습니다', '주의를 받았습니다'처럼 과거형 종결을 사용하세요.",
+    "'안내드립니다', '진행하고 있습니다', '진행할 예정입니다' 등 현재형·미래형 안내 문구는 쓰지 마세요.",
+    "'12/3 문법시험이 있음을 안내드립니다'처럼 미래 시험을 예고한 공지는 주간 회고에서 제외하세요. 실제 시험을 실시했다고 추측해서도 안 됩니다.",
+    "예: 듣기평가 오답에 대한 딕테이션 연습을 실제로 진행한 기록이 있으면 그 활동만 한 번 회고하고, 교재 전달 예정은 제외하세요.",
     "한 날짜의 메모 안에 반복 공지와 새로운 사건이 함께 있으면, 반복 공지는 generalNotice에 1회만 적고 새로운 사건만 incidents로 나누세요.",
     "날짜를 특정할 필요 없는 일상적인 학습 안내에는 날짜를 붙이지 마세요.",
-    "incidents: 정말 특별한 단발성 사실만 날짜별로 한 문장씩 반환하세요.",
+    "incidents: 특별한 단발성 사실을 빠뜨리지 않고, 실제 발생한 날짜별로 과거형 한 문장씩 반환하세요.",
     "주의를 받은 날, 수업 중 소란, 특이한 행동, 특별한 개별 상담 등 분명히 기록된 사건만 incidents에 넣으세요.",
+    "시험 점수, 숙제 이행, 재시험 여부, 출결은 코드가 별도 표시하므로 개별 전달사항에서 중복 설명하지 마세요.",
     "다른 날짜에 동일한 내용을 복사한 것으로 보이면 사건이 매일 재발했다고 추측하지 마세요.",
+    "기록에 없는 성격 판단, 숙제 완료 추정, 재시험 결과 추정 등을 추가하지 마세요.",
     "incidents 항목의 date는 입력 dates의 날짜 중 하나를 그대로 사용하세요.",
     "특정 사건 날짜가 자료에서 확실하지 않으면 incidents로 만들지 말고 일반 안내로 남기세요.",
     "개별 전달사항에 없는 사실이나 감정·성격 평가를 만들어내지 마세요.",
@@ -272,15 +463,22 @@ async function summarizeNarrative(progress, groupedNotes) {
     const sourceIncidentDates = new Set(groupedNotes.flatMap((group) =>
       group.dates.length === 1 ? group.dates : []
     ));
-    const incidents = (Array.isArray(parsed.incidents) ? parsed.incidents : [])
+    const aiIncidents = (Array.isArray(parsed.incidents) ? parsed.incidents : [])
       .filter((item) =>
-        item &&
-        sourceIncidentDates.has(item.date) &&
-        typeof item.text === "string" &&
-        item.text.trim()
+        item && sourceIncidentDates.has(item.date) &&
+        typeof item.text === "string" && item.text.trim()
       )
-      .map((item) => ({ date: item.date, text: item.text.trim().slice(0, 220) }))
-      .filter((item, idx, list) => list.findIndex((other) => other.date === item.date && other.text === item.text) === idx)
+      .map((item) => ({ date: item.date, text: pastTenseOnly(item.text).slice(0, 260) }))
+      .filter((item) => item.text);
+
+    const incidents = [...aiIncidents];
+    for (const item of guaranteedIncidents(groupedNotes)) {
+      // 같은 날짜에 AI가 사건을 이미 기록했다면 중복하지 않습니다.
+      if (!incidents.some((other) => other.date === item.date)) incidents.push(item);
+    }
+    const uniqueIncidents = incidents
+      .filter((item, idx, list) => list.findIndex((other) =>
+        other.date === item.date && fingerprint(other.text) === fingerprint(item.text)) === idx)
       .sort((a, b) => a.date.localeCompare(b.date));
 
     return {
@@ -288,9 +486,9 @@ async function summarizeNarrative(progress, groupedNotes) {
         ? parsed.learning.filter((v) => typeof v === "string" && v.trim()).slice(0, 3).map((v) => v.trim().slice(0, 240))
         : fallback.learning,
       generalNotice: typeof parsed.generalNotice === "string"
-        ? parsed.generalNotice.trim().slice(0, 550)
-        : fallback.generalNotice,
-      incidents
+        ? pastTenseOnly(parsed.generalNotice).slice(0, 550)
+        : pastTenseOnly(fallback.generalNotice),
+      incidents: uniqueIncidents
     };
   } finally {
     clearTimeout(timer);
