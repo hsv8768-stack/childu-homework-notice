@@ -19,6 +19,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const DAYS = 7;
+// 관리자 주간 요약 기준일 포함 7일. 월 경계에서 날짜 필터를 초기화하지 않습니다.
 const MAX_CALLS_PER_DAY = 150;
 const HEADING = "[ChiidU 모스트영어학원 주간 학습 안내]";
 const CLOSING = "가정에서는 매일 숙제사이트에서 숙제와 수업현황을 확인해주시길 바랍니다💗";
@@ -273,7 +274,7 @@ function getGroupedNotes(records, studentName) {
     for (const raw of [record.individualNotice, record.memo]) {
       const text = historicalNote(raw, studentName);
       const key = fingerprint(text);
-      if (!key) continue;
+      if (!key || !isSubstantivePersonalNote(text)) continue;
       let group = groups.find((item) => item.key === key);
       if (!group) {
         group = { key, text, dates: [] };
@@ -283,6 +284,15 @@ function getGroupedNotes(records, studentName) {
     }
   }
   return groups.map(({ text, dates }) => ({ text, dates: dates.sort() }));
+}
+
+// 개인 안내가 전혀 없으면 AI가 반별 수업 진도만 보고 개인 메시지를 창작하지 않도록 합니다.
+// "-", "없음", "개별 안내 없음" 등은 메시지가 아닌 빈 기록으로 취급합니다.
+function isSubstantivePersonalNote(text) {
+  const raw = String(text ?? "").trim();
+  if (!raw) return false;
+  const compacted = raw.replace(/[\s.,!~·:：()[\]{}-]/g, "");
+  return !/^(?:없음|해당없음|미입력|미기록|특이사항없음|개별안내없음|개별안내없습니다|개별전달사항없음|개별전달사항없습니다|전달사항없음|전달사항없습니다|안내없음|특이사항무)$/.test(compacted);
 }
 
 function isSpecificIncident(text) {
@@ -352,6 +362,29 @@ function mergePersonalRecords(savedHistory, notionPages, name, level, allowedDat
     byDate.set(date, merged);
   }
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
+}
+
+// 관리자가 11월 말/12월 초 기록 누락 원인을 확인할 수 있도록
+// 조회한 날짜별 "존재 여부"만 기록합니다. 학생 이름/성적/개별 메시지는 기록하지 않습니다.
+function sourceCoverage(dates, savedPersonal, savedClass, notionPersonal, notionClass, name, level) {
+  const kvPersonal = new Set((savedPersonal || []).map(item => String(item?.date || "").slice(0, 10)));
+  const kvClass = new Set((savedClass || []).map(item => String(item?.date || "").slice(0, 10)));
+  const livePersonal = new Set((notionPersonal || [])
+    .map(page => fromNotionAlert(page))
+    .filter(item => item.public !== false && compact(item.studentName) === compact(name) && normalizeLevel(item.level) === level)
+    .map(item => String(item.date || "").slice(0, 10)));
+  const liveClass = new Set((notionClass || [])
+    .map(page => getHomeworkFromPage(page))
+    .filter(item => item.public !== false && normalizeLevel(item.level) === level)
+    .map(item => String(item.date || "").slice(0, 10)));
+
+  return dates.map(date => ({
+    date,
+    individualKV: kvPersonal.has(date),
+    individualNotion: livePersonal.has(date),
+    classKV: kvClass.has(date),
+    classNotion: liveClass.has(date)
+  }));
 }
 
 // Study Planner 진도는 AI에게 풀어쓰게 맡기지 않고 정확한 교재명 + Time 범위로 묶습니다.
@@ -431,7 +464,8 @@ function summarizeStudyPlanner(progress) {
 
 function fallbackNarrative(progress, groups) {
   const learning = [...new Set(progress.map((item) => item.todayClass))].slice(0, 5);
-  const generalNotice = groups.map((group) => group.text).slice(0, 3).join(" / ");
+  const generalNotice = groups.filter((group) => isSubstantivePersonalNote(group.text))
+    .map((group) => group.text).slice(0, 3).join(" / ");
   return { learning, generalNotice: pastTenseOnly(generalNotice), incidents: guaranteedIncidents(groups) };
 }
 
@@ -453,7 +487,9 @@ async function summarizeNarrative(progress, groupedNotes) {
     "교재명, 단원명, Time 번호, 시험 범위는 입력에서 확인한 그대로 유지하세요.",
     "단어·문법·독해의 시험 점수나 출결·숙제 이행은 다른 코드가 정리하므로 언급하지 마세요.",
     "재시험 사실도 확인 사항에서 따로 표시하므로 개별 전달사항에서 같은 내용을 반복하지 마세요.",
-    "generalNotice: 이번 주에 실제로 있었던 활동·지도·반응을 과거형으로 1~3문장만 정리하세요.",
+    "generalNotice는 오직 individualNotices 기록으로부터 작성하세요. classProgress(반별 오늘의 수업)를 개인 전달사항에 옮기거나 다시 쓰면 안 됩니다.",
+    "individualNotices가 []라면 generalNotice는 반드시 빈 문자열, incidents는 반드시 []입니다.",
+    "generalNotice: 개인 메시지에 기록된 실제 활동·지도·반응만 과거형으로 1~3문장 정리하세요.",
     "개별 전달사항은 학부모님이 지난 일주일을 돌아보는 글입니다. '진행했습니다', '연습했습니다', '주의를 받았습니다'처럼 과거형 종결을 사용하세요.",
     "'안내드립니다', '진행하고 있습니다', '진행할 예정입니다' 등 현재형·미래형 안내 문구는 쓰지 마세요.",
     "'12/3 문법시험이 있음을 안내드립니다'처럼 미래 시험을 예고한 공지는 주간 회고에서 제외하세요. 실제 시험을 실시했다고 추측해서도 안 됩니다.",
@@ -469,7 +505,8 @@ async function summarizeNarrative(progress, groupedNotes) {
     "특정 사건 날짜가 자료에서 확실하지 않으면 incidents로 만들지 말고 일반 안내로 남기세요.",
     "개별 전달사항에 없는 사실이나 감정·성격 평가를 만들어내지 마세요.",
     "반복 설명, 과장된 칭찬, 기계적인 문장, 필요 없는 서론·마무리는 쓰지 마세요.",
-    "해당 내용이 없으면 learning은 [], generalNotice는 빈 문자열, incidents는 []로 반환하세요."
+    "해당 개인 메시지가 없으면 learning이 있어도 generalNotice는 빈 문자열이고 incidents는 []이어야 합니다.",
+    "해당 수업 내용이 없으면 learning은 []로 반환하세요."
   ].join("\n");
 
   const controller = new AbortController();
@@ -561,10 +598,11 @@ async function summarizeNarrative(progress, groupedNotes) {
       learning: Array.isArray(parsed.learning)
         ? parsed.learning.filter((v) => typeof v === "string" && v.trim()).slice(0, 3).map((v) => v.trim().slice(0, 240))
         : fallback.learning,
-      generalNotice: typeof parsed.generalNotice === "string"
+      // 노션에 개인 메시지가 없는 학생에게 AI가 반별 진도를 개인 안내로 재작성하지 못하게 합니다.
+      generalNotice: groupedNotes.length > 0 && typeof parsed.generalNotice === "string"
         ? pastTenseOnly(parsed.generalNotice).slice(0, 550)
-        : pastTenseOnly(fallback.generalNotice),
-      incidents: uniqueIncidents
+        : groupedNotes.length > 0 ? pastTenseOnly(fallback.generalNotice) : "",
+      incidents: groupedNotes.length > 0 ? uniqueIncidents : []
     };
   } finally {
     clearTimeout(timer);
@@ -614,6 +652,10 @@ export async function POST(request) {
 
     const personalRecords = mergePersonalRecords(savedPersonal, notionPersonal, name, level, allowedDates);
     const classProgress = mergeClassProgress(savedClass, notionClass, level, allowedDates, name);
+    const coverage = sourceCoverage(dates, savedPersonal, savedClass, notionPersonal, notionClass, name, level);
+    console.info("Weekly summary date coverage:", JSON.stringify({
+      start: dates[0], end: dates[dates.length - 1], days: coverage
+    }));
 
     if (!personalRecords.length && !classProgress.length) {
       return Response.json({ error: "해당 7일에 조회할 수 있는 학습 기록이 없습니다." }, { status: 404 });
@@ -656,12 +698,16 @@ export async function POST(request) {
     }
     if (exceptions.length) sections.push(`📌 확인 사항\n${exceptions.join("\n")}`);
 
-    const noticeLines = [];
-    if (narrative.generalNotice) noticeLines.push(narrative.generalNotice);
-    for (const item of narrative.incidents) {
-      noticeLines.push(`- ${dateLabel(item.date)} ${item.text}`);
+    // 개인 기록에서 실제 메시지를 찾은 경우에만 개별 전달사항 섹션을 만듭니다.
+    // 반별 "오늘의 수업"만 존재할 때는 제목도 출력하지 않습니다.
+    if (notes.length > 0) {
+      const noticeLines = [];
+      if (narrative.generalNotice) noticeLines.push(narrative.generalNotice);
+      for (const item of narrative.incidents) {
+        noticeLines.push(`- ${dateLabel(item.date)} ${item.text}`);
+      }
+      if (noticeLines.length) sections.push(`💌 개별 전달사항\n${noticeLines.join("\n")}`);
     }
-    if (noticeLines.length) sections.push(`💌 개별 전달사항\n${noticeLines.join("\n")}`);
     sections.push(CLOSING);
 
     return Response.json({
@@ -669,6 +715,8 @@ export async function POST(request) {
       periodStart: dates[0],
       periodEnd: dates[dates.length - 1],
       dates,
+      // 관리자 전용 데이터 존재 여부 진단. 학부모 발송용 text에는 포함되지 않습니다.
+      sourceCoverage: coverage,
       personalRecordCount: personalRecords.length,
       classRecordCount: classProgress.length
     }, {
