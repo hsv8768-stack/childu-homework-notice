@@ -19,6 +19,7 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const DAYS = 7;
+// v7: 노션 상태 필드 별칭 확장 + 날짜별 관리자 진단 (학부모 복사문에는 미포함).
 // 관리자 주간 요약 기준일 포함 7일. 월 경계에서 날짜 필터를 초기화하지 않습니다.
 const MAX_CALLS_PER_DAY = 150;
 const HEADING = "[ChiidU 모스트영어학원 주간 학습 안내]";
@@ -86,21 +87,39 @@ function safeText(value, studentName = "", max = 1400) {
     .replace(/https?:\/\/\S+/gi, "[링크]");
 }
 
+// 노션 속성명이 버전별로 조금 달라도, 실제 입력된 값을 우선 읽습니다.
+// 첫 번째 별칭 칸이 존재하지만 비어 있을 때 다른 별칭 칸도 확인합니다.
 function readProp(page, names) {
-  return propText(getProp(page, names)).trim();
+  for (const name of names) {
+    const value = propText(getProp(page, [name])).trim();
+    if (value) return value;
+  }
+  return "";
 }
 
-// 기존에 저장된 값 + 노션에 추가된 세부 시험/출결/숙제 칸 읽기
+// 숙제 사이트의 개인 학습 알림 DB와 동일한 데이터 원본을 사용합니다.
 function fromNotionAlert(page) {
+  const base = getAlertFromPage(page);
   return {
-    ...getAlertFromPage(page),
+    ...base,
     listening: readProp(page, ["듣기시험", "듣기 시험", "듣기 점수", "듣기"]),
     reading: readProp(page, ["독해시험", "독해 시험", "독해 점수"]),
     grammarSpecific: readProp(page, ["문법시험", "문법 시험", "문법 점수"]),
-    // 노션에서 재시험 속성을 '단어재시험여부'로 명명한 경우도 지원
-    retest: readProp(page, ["단어재시험여부", "단어 재시험 여부", "단어재시험", "재시험", "재시험 여부", "리테스트"]) || getAlertFromPage(page).retest,
-    homeworkCompletion: readProp(page, ["숙제 이행", "숙제이행", "숙제 완료 여부"]),
-    attendance: readProp(page, ["출결", "출결 상태", "출석 상태"])
+    retest: readProp(page, [
+      "단어재시험여부", "단어 재시험 여부", "단어 재시험", "단어재시험",
+      "재시험 여부", "재시험여부", "재시험", "리테스트", "리테스트 여부"
+    ]) || base.retest,
+    homeworkCompletion: readProp(page, [
+      "숙제 이행", "숙제이행", "숙제 이행 여부", "숙제이행여부",
+      "숙제 여부", "숙제여부", "숙제 완료 여부", "숙제완료여부",
+      "과제 이행", "과제이행", "과제 이행 여부", "과제 여부", "과제여부",
+      "숙제 제출 여부", "숙제제출여부", "과제 수행 여부"
+    ]) || base.homeworkCompletion || "",
+    attendance: readProp(page, [
+      "출결", "출결 상태", "출결상태", "출결 여부", "출결여부",
+      "출석 상태", "출석상태", "출석 여부", "출석여부", "출석",
+      "출결 사항", "출결사항", "지각/결석","조퇴","지각"
+    ]) || base.attendance || ""
   };
 }
 
@@ -176,32 +195,44 @@ function examLines(records) {
 // X, 없음, 미실시는 '재시험을 보지 않았다'는 뜻이므로 발송하지 않습니다.
 function retestResult(value) {
   const v = normalValue(value);
-  if (!v || ["x", "×", "-", "해당없음", "없음", "미실시", "미응시", "no", "n", "미입력"].includes(v)) return "";
+  if (!v || ["x", "×", "-", "해당없음", "없음", "미실시", "미응시", "no", "n", "미입력", "불필요"].includes(v)) return "";
   if (/재시험(없음|안함|미실시|불필요)|재시험대상아님/.test(v)) return "";
   if (/예정|예고|다음주|내일/.test(v) && !/실시했|진행했|응시했|봤음|보았음/.test(v)) return "";
   if (/미통과|불합격|재시험불합격/.test(v)) return "단어 재시험 미통과";
   if (/통과|합격/.test(v)) return "단어 재시험 통과";
-  if (["o", "○", "◯", "예", "yes", "y", "실시", "응시"].includes(v) ||
+  if (["o", "○", "◯", "⭕", "예", "yes", "y", "실시", "응시", "실시함"].includes(v) ||
       /재시험|재응시|리테스트|재평가/.test(v)) return "단어 재시험 O";
   return "";
 }
 
 function homeworkException(value) {
   const v = normalValue(value);
-  if (!v || ["-", "미입력", "해당없음", "없음"].includes(v)) return "";
-  if (/부분|일부|미흡|덜함/.test(v) || ["△", "▲", "세모"].includes(v)) return "숙제 부분완료(△)";
-  if (/미완료|미제출|미이행|안해|안함|하지않|누락|미지참|못해|못함|미수행/.test(v) || ["x", "×", "❌"].includes(v)) return "숙제 미완료(X)";
-  // 완료, 제출, O 등 정상 이행은 안내문에서 생략
+  if (!v || ["-", "미입력", "해당없음", "없음", "미기록"].includes(v)) return "";
+  if (/부분|일부|미흡|덜함|절반|반만/.test(v) || ["△", "▲", "세모"].includes(v)) return "숙제 부분완료(△)";
+  if (/미완|미제출|미이행|미수행|미지참|누락|안해|안함|해오지|못해|못함|하지않|안가져|안가져옴/.test(v) ||
+      ["x", "×", "❌", "✕", "✖"].includes(v)) return "숙제 미완료(X)";
+  // 완료, 제출, O 등 정상 이행은 안내문에서 생략합니다.
   return "";
 }
 
 function attendanceException(value) {
   const v = normalValue(value);
   if (!v || /지각없음|결석없음|정상출석|모두출석|개근/.test(v)) return "";
-  if (/결석/.test(v) || ["x", "×"].includes(v)) return "결석(X)";
-  if (/지각/.test(v) || ["△", "▲"].includes(v)) return "지각(△)";
+  if (/결석|무단결석|병결|사유결석|미출석/.test(v) || ["x", "×", "❌"].includes(v)) return "결석(X)";
+  if (/지각|늦게|늦음|지연출석/.test(v) || ["△", "▲", "세모"].includes(v)) return "지각(△)";
   if (/조퇴/.test(v)) return "조퇴";
   return "";
+}
+
+// 예전에 만들어진 KV 레코드에 속성명이 다르게 저장됐더라도 해석할 수 있게 합니다.
+function normalizeSavedAlert(value) {
+  const raw = value && typeof value === "object" ? value : {};
+  return {
+    ...raw,
+    retest: String(raw.retest || raw.retestStatus || raw.wordRetest || raw["재시험 여부"] || raw["재시험"] || "").trim(),
+    homeworkCompletion: String(raw.homeworkCompletion || raw.homeworkStatus || raw.homeworkDone || raw.homeworkCheck || raw["숙제 이행"] || raw["숙제여부"] || "").trim(),
+    attendance: String(raw.attendance || raw.attendanceStatus || raw.attendanceCheck || raw["출결"] || raw["출결여부"] || "").trim()
+  };
 }
 
 // 일어난 날짜별 사실은 AI에 맡기지 않습니다.
@@ -212,13 +243,36 @@ function exceptionLines(records) {
     const parts = [];
     const retest = retestResult(record.retest);
     const homework = homeworkException(record.homeworkCompletion || record.homeworkStatus);
-    const attendance = attendanceException(record.attendance);
+    const attendance = attendanceException(record.attendance || record.attendanceStatus);
     if (retest) parts.push(retest);
     if (homework) parts.push(homework);
     if (attendance) parts.push(attendance);
     if (parts.length) lines.push(`- ${dateLabel(record.date)}: ${parts.join(" · ")}`);
   }
   return lines;
+}
+
+// 관리자 전용 상태 진단. 응답에만 들어가며 카카오톡 복사 문구에는 포함되지 않습니다.
+// 개인 메모/점수/학생 이름은 진단 항목에 담지 않습니다.
+function buildStatusAudit(records, dates) {
+  const recordByDate = new Map(records.map((r) => [r.date, r]));
+  return dates.map((date) => {
+    const r = recordByDate.get(date);
+    const retestRaw = String(r?.retest ?? "").trim();
+    const homeworkRaw = String(r?.homeworkCompletion || r?.homeworkStatus || "").trim();
+    const attendanceRaw = String(r?.attendance || r?.attendanceStatus || "").trim();
+    const retest = retestResult(retestRaw);
+    const homework = homeworkException(homeworkRaw);
+    const attendance = attendanceException(attendanceRaw);
+    return {
+      date,
+      recordFound: Boolean(r),
+      input: { retest: Boolean(retestRaw), homework: Boolean(homeworkRaw), attendance: Boolean(attendanceRaw) },
+      classified: { retest, homework, attendance },
+      // 관리자만 확인할 수 있는 값. 표시 문구에 섞지 않습니다.
+      raw: { retest: retestRaw.slice(0, 100), homework: homeworkRaw.slice(0, 100), attendance: attendanceRaw.slice(0, 100) }
+    };
+  });
 }
 
 // 반별·개별 기록과 다른, 다가오는 일정만 알려주는 문장은 '지난주 있었던 일'로 쓰지 않습니다.
@@ -339,7 +393,7 @@ function mergePersonalRecords(savedHistory, notionPages, name, level, allowedDat
   for (const item of Array.isArray(savedHistory) ? savedHistory : []) {
     const date = String(item?.date ?? "").slice(0, 10);
     if (!allowedDates.has(date)) continue;
-    byDate.set(date, { ...(item.alert || item.payload || {}), date });
+    byDate.set(date, { ...normalizeSavedAlert(item.alert || item.payload || {}), date });
   }
 
   const live = (Array.isArray(notionPages) ? notionPages : [])
@@ -663,6 +717,16 @@ export async function POST(request) {
 
     const scores = examLines(personalRecords);
     const exceptions = exceptionLines(personalRecords);
+    const statusAudit = buildStatusAudit(personalRecords, dates);
+    // Vercel Runtime Logs에서 개인정보 없이 날짜별 인식 여부만 진단할 수 있습니다.
+    console.info("Weekly summary status coverage:", JSON.stringify(statusAudit.map(({date, recordFound, input, classified}) => ({
+      date, recordFound, input,
+      recognized: {
+        retest: Boolean(classified.retest),
+        homework: Boolean(classified.homework),
+        attendance: Boolean(classified.attendance)
+      }
+    }))));
     const notes = getGroupedNotes(personalRecords, name);
     // 반별 Study Planner Time 진도는 확정된 번호만 서버에서 묶어 기록합니다.
     // 수요일 반별 수업 기록이 없어도 개인 기록은 모든 요일의 원본을 유지합니다.
@@ -718,7 +782,8 @@ export async function POST(request) {
       // 관리자 전용 데이터 존재 여부 진단. 학부모 발송용 text에는 포함되지 않습니다.
       sourceCoverage: coverage,
       personalRecordCount: personalRecords.length,
-      classRecordCount: classProgress.length
+      classRecordCount: classProgress.length,
+      statusAudit
     }, {
       headers: { "Cache-Control": "private, no-store" }
     });
