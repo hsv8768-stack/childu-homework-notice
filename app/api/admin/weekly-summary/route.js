@@ -144,8 +144,9 @@ function examLines(records) {
   const wordTests = [];
   const latest = { listening: "", reading: "", grammar: "", combined: "" };
   for (const record of records) {
-    // 수요일에는 단어시험을 치르지 않으므로 기록이 들어와도 결과에는 표시하지 않습니다.
-    if (dayOfWeek(record.date) !== 3 && isScore(record.word)) {
+    // 요일별 일괄 제외 금지: 일부 학생은 수요일에도 개별 단어시험을 봅니다.
+    // 개인 기록에 실제 점수가 있는 날짜라면 요일과 무관하게 표시합니다.
+    if (isScore(record.word)) {
       wordTests.push(`${dateLabel(record.date)} ${String(record.word).trim()}`);
     }
     if (isScore(record.listening)) latest.listening = String(record.listening).trim();
@@ -353,6 +354,81 @@ function mergePersonalRecords(savedHistory, notionPages, name, level, allowedDat
   return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date));
 }
 
+// Study Planner 진도는 AI에게 풀어쓰게 맡기지 않고 정확한 교재명 + Time 범위로 묶습니다.
+// 예: Study Planner GK003 Time 21 / Time 22 / Time 23
+//     → Study Planner GK003 Time 21–23
+// 중간 번호가 기록에 없으면 21, 23처럼 표시하며 22를 추정하지 않습니다.
+const STUDY_PLANNER_PATTERN = /\bStudy\s*Planner\s+([A-Za-z]{1,5}\d{2,4}(?:\([A-Za-z0-9]+\))?)\s*Time\s*(\d{1,3}(?:\s*[-–~～·,/&]\s*\d{1,3})*)/giu;
+
+function extractTimeNumbers(value) {
+  const text = String(value || "");
+  const numbers = new Set((text.match(/\d{1,3}/g) || []).map(Number));
+  // 하이픈/~ 는 범위, 쉼표/·/슬래시는 개별 번호로 처리합니다.
+  for (const match of text.matchAll(/(\d{1,3})\s*[-–~～]\s*(\d{1,3})/g)) {
+    const first = Number(match[1]);
+    const last = Number(match[2]);
+    if (first <= last && last - first <= 20) {
+      for (let n = first; n <= last; n++) numbers.add(n);
+    }
+  }
+  return [...numbers].filter((num) => Number.isInteger(num) && num > 0);
+}
+
+function timeRanges(numbers) {
+  const sorted = [...new Set(numbers)].sort((a, b) => a - b);
+  if (!sorted.length) return "";
+  const parts = [];
+  let start = sorted[0];
+  let end = start;
+  for (const value of sorted.slice(1)) {
+    if (value === end + 1) {
+      end = value;
+    } else {
+      parts.push(start === end ? String(start) : `${start}–${end}`);
+      start = end = value;
+    }
+  }
+  parts.push(start === end ? String(start) : `${start}–${end}`);
+  return parts.join(", ");
+}
+
+function summarizeStudyPlanner(progress) {
+  const groups = new Map();
+  const otherProgress = [];
+
+  for (const item of progress) {
+    const source = String(item?.todayClass || "").trim();
+    if (!source) continue;
+
+    const matches = [...source.matchAll(STUDY_PLANNER_PATTERN)];
+    if (!matches.length) {
+      otherProgress.push(item);
+      continue;
+    }
+
+    for (const match of matches) {
+      const course = match[1].toUpperCase();
+      if (!groups.has(course)) groups.set(course, new Set());
+      for (const number of extractTimeNumbers(match[2])) {
+        groups.get(course).add(number);
+      }
+    }
+
+    // 동일 문자열 안에 Study Planner 외의 실질적인 수업 내용이 있으면 따로 요약합니다.
+    const rest = source.replace(STUDY_PLANNER_PATTERN, " ")
+      .replace(/^[\s,;:：·/~—–-]+|[\s,;:：·/~—–-]+$/g, "")
+      .trim();
+    if (rest && !/^(?:진도|진행|학습|수업|진도\s*완료|진도\s*진행|학습했습니다|진행했습니다|진도\s*학습)[.!]?$/u.test(rest)) {
+      otherProgress.push({ ...item, todayClass: rest });
+    }
+  }
+
+  const studyLines = [...groups.entries()].map(([course, numbers]) =>
+    `Study Planner ${course} Time ${timeRanges([...numbers])}`
+  );
+  return { studyLines, otherProgress };
+}
+
 function fallbackNarrative(progress, groups) {
   const learning = [...new Set(progress.map((item) => item.todayClass))].slice(0, 5);
   const generalNotice = groups.map((group) => group.text).slice(0, 3).join(" / ");
@@ -546,8 +622,11 @@ export async function POST(request) {
     const scores = examLines(personalRecords);
     const exceptions = exceptionLines(personalRecords);
     const notes = getGroupedNotes(personalRecords, name);
+    // 반별 Study Planner Time 진도는 확정된 번호만 서버에서 묶어 기록합니다.
+    // 수요일 반별 수업 기록이 없어도 개인 기록은 모든 요일의 원본을 유지합니다.
+    const { studyLines, otherProgress } = summarizeStudyPlanner(classProgress);
 
-    const narrativeNeeded = classProgress.length > 0 || notes.length > 0;
+    const narrativeNeeded = otherProgress.length > 0 || notes.length > 0;
     if (narrativeNeeded) {
       const limitKey = `childu:weekly-ai:limit:${todayKst()}`;
       const used = await kv.incr(limitKey);
@@ -558,7 +637,7 @@ export async function POST(request) {
     }
 
     const narrative = narrativeNeeded
-      ? await summarizeNarrative(classProgress, notes)
+      ? await summarizeNarrative(otherProgress, notes)
       : { learning: [], generalNotice: "", incidents: [] };
 
     const sections = [
@@ -566,8 +645,14 @@ export async function POST(request) {
       `안녕하세요. ${name} 학생의 ${weekLabel(targetDate)} 학습 내용을 안내드립니다.`
     ];
     if (scores.length) sections.push(`📊 시험 결과\n${scores.join("\n")}`);
-    if (narrative.learning.length) {
-      sections.push(`📘 학습 내용\n${narrative.learning.map((item) => `- ${item}`).join("\n")}`);
+    const learningLines = [
+      ...studyLines,
+      ...narrative.learning.filter((item) =>
+        !studyLines.some((study) => fingerprint(study) === fingerprint(item))
+      )
+    ];
+    if (learningLines.length) {
+      sections.push(`📘 학습 내용\n${learningLines.map((item) => `- ${item}`).join("\n")}`);
     }
     if (exceptions.length) sections.push(`📌 확인 사항\n${exceptions.join("\n")}`);
 
